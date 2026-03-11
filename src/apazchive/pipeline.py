@@ -8,6 +8,8 @@ import os
 import queue
 import tempfile
 import threading
+import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 
 import arxiv
@@ -20,6 +22,88 @@ CATEGORIES = ["cs.LG", "cs.AI", "cs.CV", "cs.CL", "cs.NE", "stat.ML"]
 
 PAPERS_DIR  = "papers"
 MAX_WORKERS = 20
+
+# ---------------------------------------------------------------------------
+# OAI-PMH harvesting
+# ---------------------------------------------------------------------------
+
+OAI_PMH_BASE  = "https://oaipmh.arxiv.org/oai"
+OAI_PMH_DELAY = 3  # seconds between paginated requests (arxiv policy)
+
+# Map category names to OAI-PMH set specs
+_OAI_SETS = {
+    "cs.LG": "cs:cs:LG",
+    "cs.AI": "cs:cs:AI",
+    "cs.CV": "cs:cs:CV",
+    "cs.CL": "cs:cs:CL",
+    "cs.NE": "cs:cs:NE",
+    "stat.ML": "stat:stat:ML",
+}
+
+_OAI_NS = {
+    "oai":   "http://www.openarchives.org/OAI/2.0/",
+    "arxiv": "http://arxiv.org/OAI/arXiv/",
+}
+
+
+def _oai_pmh_papers(categories, from_date, limit=None, verbose=False):
+    """Yield arXiv paper IDs via OAI-PMH for the given categories and start date."""
+    seen  = set()
+    count = 0
+    from_str = from_date.strftime("%Y-%m-%d")
+
+    for cat in categories:
+        set_spec = _OAI_SETS.get(cat)
+        if set_spec is None:
+            print(f"Warning: no OAI-PMH set known for category {cat!r}, skipping")
+            continue
+
+        params: dict = {
+            "verb": "ListRecords",
+            "metadataPrefix": "arXiv",
+            "set": set_spec,
+            "from": from_str,
+        }
+
+        while True:
+            if verbose:
+                print(f"  OAI-PMH {params}")
+            resp = requests.get(OAI_PMH_BASE, params=params, timeout=60)
+            resp.raise_for_status()
+
+            root = ET.fromstring(resp.text)
+
+            error = root.find("oai:error", _OAI_NS)
+            if error is not None:
+                code = error.get("code", "")
+                msg  = (error.text or "").strip()
+                if code == "noRecordsMatch":
+                    break
+                raise RuntimeError(f"OAI-PMH error [{code}]: {msg}")
+
+            for record in root.findall(".//oai:record", _OAI_NS):
+                header = record.find("oai:header", _OAI_NS)
+                if header is None or header.get("status") == "deleted":
+                    continue
+                id_el = header.find("oai:identifier", _OAI_NS)
+                if id_el is None:
+                    continue
+                # identifier format: oai:arXiv.org:PAPER_ID
+                paper_id = id_el.text.split(":")[-1]
+                if paper_id in seen:
+                    continue
+                seen.add(paper_id)
+                yield paper_id
+                count += 1
+                if limit and count >= limit:
+                    return
+
+            token_el = root.find(".//oai:resumptionToken", _OAI_NS)
+            if token_el is None or not (token_el.text or "").strip():
+                break
+
+            params = {"verb": "ListRecords", "resumptionToken": token_el.text.strip()}
+            time.sleep(OAI_PMH_DELAY)
 
 # ---------------------------------------------------------------------------
 # Nougat PDF fallback (lazy-loaded, GPU-serialised)
@@ -53,8 +137,7 @@ def _fetch_pdf(paper_id: str, dest: str) -> None:
 # Per-paper processing
 # ---------------------------------------------------------------------------
 
-def process_paper(paper, papers_dir, dl_lock, skip_lock, print_lock, verbose, inline_refs, skip_nougat=False):
-    paper_id = paper.entry_id.split("/")[-1]
+def process_paper(paper_id, papers_dir, dl_lock, skip_lock, print_lock, verbose, inline_refs, skip_nougat=False):
     out_path = os.path.join(papers_dir, f"{paper_id}.md")
 
     if os.path.exists(out_path):
@@ -127,6 +210,7 @@ def run(
     papers_dir: str = PAPERS_DIR,
     max_workers: int = MAX_WORKERS,
     skip_nougat: bool = False,
+    oai_pmh: bool = False,
 ):
     os.makedirs(papers_dir, exist_ok=True)
 
@@ -137,25 +221,17 @@ def run(
     done_count = 0
     done_lock  = threading.Lock()
 
-    query = " OR ".join(f"cat:{cat}" for cat in CATEGORIES)
     three_months_ago = datetime.now() - timedelta(days=90)
-    search = arxiv.Search(
-        query=query,
-        max_results=float("inf"),
-        sort_by=arxiv.SortCriterion.SubmittedDate,
-        sort_order=arxiv.SortOrder.Descending,
-    )
-    client = arxiv.Client(page_size=100, delay_seconds=3, num_retries=5)
 
     def worker():
         nonlocal done_count
         while True:
-            paper = work_q.get()
-            if paper is None:
+            paper_id = work_q.get()
+            if paper_id is None:
                 work_q.task_done()
                 break
-            paper_id, status = process_paper(
-                paper, papers_dir, dl_lock, skip_lock, print_lock, verbose, inline_refs, skip_nougat
+            _, status = process_paper(
+                paper_id, papers_dir, dl_lock, skip_lock, print_lock, verbose, inline_refs, skip_nougat
             )
             work_q.task_done()
             with done_lock:
@@ -168,18 +244,33 @@ def run(
     for t in threads:
         t.start()
 
-    if verbose:
-        print(f"Fetching metadata: {query}")
     submitted = 0
-    for result in client.results(search):
+    if oai_pmh:
         if verbose:
-            print(f"Got result: {result.entry_id} — {result.title}")
-        if result.published < three_months_ago.replace(tzinfo=result.published.tzinfo):
-            break
-        work_q.put(result)
-        submitted += 1
-        if limit and submitted >= limit:
-            break
+            print(f"Fetching via OAI-PMH from {three_months_ago.date()} for: {', '.join(CATEGORIES)}")
+        for paper_id in _oai_pmh_papers(CATEGORIES, three_months_ago, limit=limit, verbose=verbose):
+            work_q.put(paper_id)
+            submitted += 1
+    else:
+        query = " OR ".join(f"cat:{cat}" for cat in CATEGORIES)
+        search = arxiv.Search(
+            query=query,
+            max_results=float("inf"),
+            sort_by=arxiv.SortCriterion.SubmittedDate,
+            sort_order=arxiv.SortOrder.Descending,
+        )
+        client = arxiv.Client(page_size=100, delay_seconds=3, num_retries=5)
+        if verbose:
+            print(f"Fetching metadata: {query}")
+        for result in client.results(search):
+            if verbose:
+                print(f"Got result: {result.entry_id} — {result.title}")
+            if result.published < three_months_ago.replace(tzinfo=result.published.tzinfo):
+                break
+            work_q.put(result.entry_id.split("/")[-1])
+            submitted += 1
+            if limit and submitted >= limit:
+                break
 
     print(f"Fetched {submitted} papers, waiting for downloads...")
     for _ in threads:
