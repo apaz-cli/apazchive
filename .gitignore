@@ -7,3 +7,4 @@ build/
 papers/
 /tmp/apazchive_test/
 *.pdf
+**/screenlog.*
